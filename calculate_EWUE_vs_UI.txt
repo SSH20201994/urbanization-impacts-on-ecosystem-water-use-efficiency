@@ -1,0 +1,295 @@
+#计算N_S的wi_wd_r
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib.cm import get_cmap
+import matplotlib as mpl
+from pathlib import Path
+
+# 配置
+CONFIG = {
+    'years': range(2001, 2020),  # 年份范围：2001-2019
+    'font': {'family': 'Times New Roman', 'size': 13},  # 字体设置
+    'bins': np.arange(0, 1.01, 0.01),  # 城市强度 (UI) 分箱：0到1，步长0.01
+    'regions': {
+        'Global': None,  # 特殊情况：聚合所有区域
+        'Global_North': 'E:/UI-VI/WUE/WUE_GISA_MOD/city_data/Global_North_UI_WUE_',
+        'Global_South': 'E:/UI-VI/WUE/WUE_GISA_MOD/city_data/Global_South_UI_WUE_'
+    },
+    'output_path_wue': 'E:/UI-VI/WUE/WUE_GISA_MOD/city_data/ui_wue_N_S_2001_2019.png',
+    'output_path_wi': 'E:/UI-VI/WUE/WUE_GISA_MOD/city_data/ui_wi_N_S_2001_2019.png',
+    'output_path_wd': 'E:/UI-VI/WUE/WUE_GISA_MOD/city_data/ui_wd_N_S_2001_2019.png',
+    'output_path_r_ui': 'E:/UI-VI/WUE/WUE_GISA_MOD/city_data/ui_r_ui_N_S_2001_2019.png',
+    'output_csv': 'E:/UI-VI/WUE/WUE_GISA_MOD/city_data/wue_ui_impacts_by_bin_by_N_S_by_year.csv',
+    'dpi': 300,
+    'cmap': 'magma'
+}
+
+# 设置字体
+plt.rc('font', **CONFIG['font'])
+
+def load_data(file_path: str) -> pd.DataFrame:
+    """加载 CSV 文件并验证所需列"""
+    try:
+        data = pd.read_csv(file_path)
+        if not {'UI', 'WUE'}.issubset(data.columns):
+            raise ValueError(f"{file_path} 缺少必需的列")
+        return data[['UI', 'WUE']].dropna()
+    except FileNotFoundError:
+        print(f"文件未找到：{file_path}")
+        return pd.DataFrame()
+    except Exception as e:
+        print(f"加载 {file_path} 时出错：{e}")
+        return pd.DataFrame()
+
+def compute_wue_stats(data: pd.DataFrame, bins: np.ndarray) -> tuple:
+    """计算每个 UI 分箱的平均 WUE、Vv、Vn、Wd、Wi 和 r(UI)"""
+    labels = [f'{bins[i]:.2f}-{bins[i+1]:.2f}' for i in range(len(bins)-1)]
+    ui_bins = pd.cut(data['UI'], bins=bins, labels=labels, include_lowest=True)
+    wue_means = [data['WUE'][ui_bins == label].mean() for label in labels]
+    result = pd.DataFrame({
+        'UI_Range': labels,
+        'WUE_Mean': np.round(wue_means, 4)
+    }).dropna()
+
+    # 计算分箱中点用于多项式拟合
+    ui_midpoints = np.array([(float(label.split('-')[0]) + float(label.split('-')[1])) / 2 for label in result['UI_Range']])
+    
+    # 拟合三次多项式
+    coeffs = np.polyfit(ui_midpoints, result['WUE_Mean'], 3)
+    poly = np.poly1d(coeffs)
+    ui_smooth = np.linspace(0, 1, 100)
+    wue_smooth = poly(ui_smooth)
+    # Vv 为 UI < 0.05 的平均 WUE，Vn 为 UI > 0.95 的平均 WUE
+    Vv = data.loc[data['UI'] < 0.05, 'WUE'].mean()
+    Vn = data.loc[data['UI'] > 0.95, 'WUE'].mean()
+    Vn = Vn if Vn > 0.1 else 0.1  # 确保 Vn 合理（最小 0.1）
+
+
+    # 计算零影响线和影响值
+    wz_list = Vv - (Vv - Vn) * ui_midpoints
+    wi_list = 100 * (result['WUE_Mean'] - wz_list) / wz_list
+    wd_list = 100 * (wz_list - Vv) / Vv
+    r_ui_list = 100 * (result['WUE_Mean'] - wz_list) / (Vv - wz_list)
+
+    result['Vv'] = Vv
+    result['Vn'] = Vn
+    result['Wi'] = np.round(wi_list, 2)
+    result['Wd'] = np.round(wd_list, 2)
+    result['r_UI'] = np.round(r_ui_list, 2)
+
+    return result, ui_smooth, wue_smooth
+
+def compute_y_limits_wue(regions: dict, years: range, bins: np.ndarray) -> tuple:
+    """计算所有区域和年份的全局 WUE 最小值和最大值"""
+    wue_min = float('inf')
+    wue_max = float('-inf')
+    
+    for region, file_prefix in regions.items():
+        if region == 'Global':
+            continue
+        for year in years:
+            file_path = f"{file_prefix}{year}.csv"
+            data = load_data(file_path)
+            if data.empty:
+                continue
+                
+            result, _, _ = compute_wue_stats(data, bins)
+            if not result['WUE_Mean'].empty:
+                wue_min = min(wue_min, result['WUE_Mean'].min())
+                wue_max = max(wue_max, result['WUE_Mean'].max())
+    
+    if wue_min == float('inf') or wue_max == float('-inf'):
+        print("未找到有效的 WUE 数据。使用默认 Y 轴范围。")
+        return (0, 10)
+    
+    padding = (wue_max - wue_min) * 0.1
+    return (max(0, wue_min - padding), wue_max + padding)
+
+def compute_y_limits_impact(impacts_df: pd.DataFrame, impact_type: str) -> tuple:
+    """计算所有区域和年份的 Wi/Wd/r_UI 的全局最小值和最大值"""
+    impact_min = impacts_df[impact_type].min()
+    impact_max = impacts_df[impact_type].max()
+    
+    padding = (impact_max - impact_min) * 0.1
+    return (impact_min - padding, impact_max + padding)
+
+def plot_ui_wue(ax: plt.Axes, region: str, file_prefix: str, years: range, bins: np.ndarray, colors: list, y_lim: tuple, impacts_summary: dict):
+    """为单个区域绘制 UI 与 WUE 的关系图"""
+    for year_idx, year in enumerate(years):
+        if region == 'Global':
+            all_data = []
+            for r, fp in CONFIG['regions'].items():
+                if r == 'Global':
+                    continue
+                file_path = f"{fp}{year}.csv"
+                data = load_data(file_path)
+                if not data.empty:
+                    all_data.append(data)
+            if not all_data:
+                continue
+            data = pd.concat(all_data, ignore_index=True)
+        else:
+            file_path = f"{file_prefix}{year}.csv"
+            data = load_data(file_path)
+            if data.empty:
+                continue
+
+        result, ui_smooth, wue_smooth = compute_wue_stats(data, bins)
+        ui_midpoints = np.array([(float(label.split('-')[0]) + float(label.split('-')[1])) / 2 for label in result['UI_Range']])
+
+        ax.scatter(ui_midpoints, result['WUE_Mean'], color=colors[year_idx], s=3, alpha=0.3)
+        ax.plot(ui_smooth, wue_smooth, color=colors[year_idx], linestyle='-', linewidth=0.7)
+        ax.plot([0, 1], [result['Vv'].iloc[0], result['Vn'].iloc[0]], color=colors[year_idx], linestyle='--', linewidth=0.7)
+        
+        wi_mean = result['Wi'].mean()
+        wd_mean = result['Wd'].mean()
+        r_ui_mean = result['r_UI'].mean()
+        ax.text(0.02, y_lim[1] * 0.9, 
+                f'Wi: {wi_mean:.1f}%\nWd: {wd_mean:.1f}%\nr(UI): {r_ui_mean:.1f}%', 
+                color=colors[year_idx], fontsize=9, bbox=dict(facecolor='white', alpha=0.8))
+
+        if region not in impacts_summary:
+            impacts_summary[region] = []
+        impacts_summary[region].append({
+            'year': year, 
+            'Wi_mean': wi_mean, 
+            'Wd_mean': wd_mean,
+            'r_UI_mean': r_ui_mean
+        })
+
+    ax.set_xlim(0, 1)
+    ax.set_ylim(*y_lim)
+    ax.set_xticks([0, 0.5, 1])
+    ax.set_xlabel('城市强度 (β)')
+    if ax.get_subplotspec().colspan.start == 0:
+        ax.set_ylabel('WUE (gC/kgH₂O)')
+    ax.set_title(region)
+    ax.set_aspect(3/4)
+
+def plot_ui_impact(ax: plt.Axes, region: str, impacts_df: pd.DataFrame, impact_type: str, years: range, colors: list, y_lim: tuple):
+    """为单个区域绘制 UI 与 Wi/Wd/r_UI 的关系图"""
+    for year_idx, year in enumerate(years):
+        year_data = impacts_df[(impacts_df['Region'] == region) & (impacts_df['Year'] == year)]
+        if year_data.empty:
+            continue
+
+        ui_midpoints = np.array([(float(label.split('-')[0]) + float(label.split('-')[1])) / 2 for label in year_data['UI_Range']])
+        impact_values = year_data[impact_type]
+        
+        ax.scatter(ui_midpoints, impact_values, color=colors[year_idx], s=3, alpha=0.3)
+        ax.plot(ui_midpoints, impact_values, color=colors[year_idx], linestyle='-', linewidth=0.7)
+
+    ax.set_xlim(0, 1)
+    ax.set_ylim(*y_lim)
+    ax.set_xticks([0, 0.5, 1])
+    ax.set_xlabel('城市强度 (β)')
+    if ax.get_subplotspec().colspan.start == 0:
+        ax.set_ylabel(f'{impact_type} (%)')
+    ax.set_title(region)
+    ax.set_aspect(3/4)
+
+def main():
+    """主函数：生成图表并导出 CSV"""
+    # 确保输出目录存在
+    output_dir = Path(CONFIG['output_csv']).parent
+    output_dir.mkdir(parents=True, exist_ok=True)
+    
+    # 收集所有数据
+    all_impacts = []
+    for region, file_prefix in CONFIG['regions'].items():
+        for year in CONFIG['years']:
+            if region == 'Global':
+                all_data = []
+                for r, fp in CONFIG['regions'].items():
+                    if r == 'Global':
+                        continue
+                    file_path = f"{fp}{year}.csv"
+                    data = load_data(file_path)
+                    if not data.empty:
+                        all_data.append(data)
+                if not all_data:
+                    continue
+                data = pd.concat(all_data, ignore_index=True)
+            else:
+                file_path = f"{file_prefix}{year}.csv"
+                data = load_data(file_path)
+                if data.empty:
+                    continue
+                
+            result, _, _ = compute_wue_stats(data, CONFIG['bins'])
+            result['Region'] = region
+            result['Year'] = year
+            all_impacts.append(result.copy())
+
+    # 将所有分箱数据合并为单个 DataFrame 并保存为 CSV
+    if all_impacts:
+        impacts_df = pd.concat(all_impacts, ignore_index=True)
+        impacts_df = impacts_df[['Year', 'Region', 'UI_Range', 'WUE_Mean', 'Vv', 'Vn', 'Wi', 'Wd', 'r_UI']]
+        impacts_df.to_csv(CONFIG['output_csv'], index=False)
+        print(f"分箱数据已保存到 {CONFIG['output_csv']}")
+
+    # 设置颜色
+    cmap = get_cmap(CONFIG['cmap'])
+    colors = [cmap(i / len(CONFIG['years'])) for i in range(len(CONFIG['years']))]
+    norm = mpl.colors.Normalize(vmin=CONFIG['years'][0], vmax=CONFIG['years'][-1])
+    sm = plt.cm.ScalarMappable(cmap=cmap, norm=norm)
+
+    # 图表 1：UI vs WUE
+    wue_y_lim = compute_y_limits_wue(CONFIG['regions'], CONFIG['years'], CONFIG['bins'])
+    fig, axes = plt.subplots(1, 3, figsize=(12, 7), dpi=CONFIG['dpi'], sharey=True)
+    impacts_summary = {}
+    for idx, (region, file_prefix) in enumerate(CONFIG['regions'].items()):
+        plot_ui_wue(axes[idx], region, file_prefix, CONFIG['years'], CONFIG['bins'], colors, wue_y_lim, impacts_summary)
+    cbar = fig.colorbar(sm, ax=axes, label='年份', fraction=0.015, pad=0.02, aspect=30)
+    cbar.set_ticks([2001, 2010, 2019])
+    plt.tight_layout()
+    plt.subplots_adjust(right=0.98, wspace=0.2)
+    plt.savefig(CONFIG['output_path_wue'], bbox_inches='tight', dpi=300)
+    plt.close()
+
+    # 图表 2：UI vs Wi
+    wi_y_lim = compute_y_limits_impact(impacts_df, 'Wi')
+    fig, axes = plt.subplots(1, 3, figsize=(12, 7), dpi=CONFIG['dpi'], sharey=True)
+    for idx, (region, _) in enumerate(CONFIG['regions'].items()):
+        plot_ui_impact(axes[idx], region, impacts_df, 'Wi', CONFIG['years'], colors, wi_y_lim)
+    cbar = fig.colorbar(sm, ax=axes, label='年份', fraction=0.015, pad=0.02, aspect=30)
+    cbar.set_ticks([2001, 2010, 2019])
+    plt.tight_layout()
+    plt.subplots_adjust(right=0.98, wspace=0.2)
+    plt.savefig(CONFIG['output_path_wi'], bbox_inches='tight', dpi=300)
+    plt.close()
+
+    # 图表 3：UI vs Wd
+    wd_y_lim = compute_y_limits_impact(impacts_df, 'Wd')
+    fig, axes = plt.subplots(1, 3, figsize=(12, 7), dpi=CONFIG['dpi'], sharey=True)
+    for idx, (region, _) in enumerate(CONFIG['regions'].items()):
+        plot_ui_impact(axes[idx], region, impacts_df, 'Wd', CONFIG['years'], colors, wd_y_lim)
+    cbar = fig.colorbar(sm, ax=axes, label='年份', fraction=0.015, pad=0.02, aspect=30)
+    cbar.set_ticks([2001, 2010, 2019])
+    plt.tight_layout()
+    plt.subplots_adjust(right=0.98, wspace=0.2)
+    plt.savefig(CONFIG['output_path_wd'], bbox_inches='tight', dpi=300)
+    plt.close()
+
+    # 图表 4：UI vs r(UI)
+    r_ui_y_lim = compute_y_limits_impact(impacts_df, 'r_UI')
+    fig, axes = plt.subplots(1, 3, figsize=(12, 7), dpi=CONFIG['dpi'], sharey=True)
+    for idx, (region, _) in enumerate(CONFIG['regions'].items()):
+        plot_ui_impact(axes[idx], region, impacts_df, 'r_UI', CONFIG['years'], colors, r_ui_y_lim)
+    cbar = fig.colorbar(sm, ax=axes, label='年份', fraction=0.015, pad=0.02, aspect=30)
+    cbar.set_ticks([2001, 2010, 2019])
+    plt.tight_layout()
+    plt.subplots_adjust(right=0.98, wspace=0.2)
+    plt.savefig(CONFIG['output_path_r_ui'], bbox_inches='tight', dpi=300)
+    plt.close()
+
+    # 打印各区域和年份的影响汇总
+    print("\n按区域和年份的影响汇总：")
+    for region, impacts in impacts_summary.items():
+        print(f"\n{region}：")
+        for entry in sorted(impacts, key=lambda x: x['year']):
+            print(f"  年份 {entry['year']}: Wi={entry['Wi_mean']:.1f}%, Wd={entry['Wd_mean']:.1f}%, r(UI)={entry['r_UI_mean']:.1f}%")
+
+if __name__ == "__main__":
+    main()

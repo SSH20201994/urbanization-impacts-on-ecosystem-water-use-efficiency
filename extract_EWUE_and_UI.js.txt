@@ -1,0 +1,99 @@
+// Impervious Surface (UI) Image
+var ISA = ee.ImageCollection("projects/my-project-990418/assets/GISA/GISA_v02");
+
+var crs_isa = ISA.first().projection();
+
+// Set target year
+var year = 2000;
+var time_1 = (year - 1) + '-01-01';
+var time_2 = (year + 2) + '-01-01';
+print('Processing period: ' + time_1 + ' to ' + time_2);
+
+// Define a single study region
+var regionAsset = "projects/ee-shouhaishi2021/assets/your_single_region_asset"; // Replace with your actual region asset path
+var regionName = "Study_Region"; 
+
+// Processing function for a single region
+function processSingleRegion(regionName, assetPath) {
+  var cityBounds = ee.FeatureCollection(assetPath);
+  
+  // Process GPP and ET data
+  var gppCollection = ee.ImageCollection("MODIS/061/MOD17A2HGF")
+                            .filterDate(time_1, time_2)
+                            .filterBounds(cityBounds)
+                            .select('Gpp');
+
+  var etCollection = ee.ImageCollection("MODIS/061/MOD16A2GF")
+                           .filterDate(time_1, time_2)
+                           .filterBounds(cityBounds)
+                           .select('ET');
+
+  // Compute total GPP (convert from 0.0001 kgC/m²/8day to gC/m²)
+  var gppMean = gppCollection.sum()
+                         .multiply(0.0001)  // Original scale factor
+                         .multiply(1000);   // Convert to gC/m²
+
+  // Compute total ET (convert from 0.1 kg/m²/8day to mm)
+  var etMean = etCollection.sum()
+                        .multiply(0.1);    // Original scale factor
+
+  // Calculate Water Use Efficiency (WUE = GPP / ET)
+  var wueImg = gppMean.divide(etMean).clip(cityBounds).rename('WUE');
+
+  
+  // Load global impervious surface (UI) data
+  var imgGlobalISA = ISA.mosaic().unmask(0).reproject({crs: crs_isa});
+
+  // Remap GISA classes: 
+  // Years 1–18 (1985–2002) → set to 1 (impervious)
+  // Years 19–37 (2003–2021) → set to 0 (non-impervious)
+  // This isolates impervious surface for the ~2002 period
+  var isa30m = imgGlobalISA.remap(
+      ee.List.sequence(1, 37, 1),
+      ee.List.repeat(1, 18).cat(ee.List.repeat(0, 19)),  
+      0
+    ).rename('UI');
+  
+  // Aggregate from 30m to 500m using mean reducer
+  var uiImg = isa30m.reduceResolution({
+    reducer: ee.Reducer.mean(),
+    maxPixels: 30240
+  }).reproject('EPSG:4326', null, 500);
+  
+  // Combine UI and WUE into a single multi-band image
+  var imgAll = uiImg.addBands(wueImg);
+  
+  // Get unique city IDs
+  var cityIds = cityBounds.aggregate_array("TARGET_FID");
+  
+  // Sample pixels within each city polygon
+  var allSamples = ee.FeatureCollection(cityIds.map(function(id) {
+    var city = cityBounds.filter(ee.Filter.eq('TARGET_FID', id)).first();
+    var samples = imgAll.sample({
+      region: city.geometry(),
+      scale: 500,
+      geometries: false
+    }).map(function(feature) {
+      return feature.set({
+        'TARGET_FID': id,
+        'CITY_NAME': city.get('CITY_NAME'),  
+        'REGION': regionName
+      });
+    });
+    return samples;
+  })).flatten();
+  
+  // Export results to Google Drive as CSV
+  Export.table.toDrive({
+    collection: allSamples,
+    description: regionName + '_UI_WUE_' + year,
+    folder: 'city_data__GSIA_MOD_WUE',
+    fileNamePrefix: regionName + '_UI_WUE_' + year,
+    fileFormat: 'CSV'
+  });
+}
+
+// Execute processing
+processSingleRegion(regionName, regionAsset);
+
+print('Processing completed for: ' + regionName);
